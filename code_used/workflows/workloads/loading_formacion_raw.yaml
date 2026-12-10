@@ -22,31 +22,37 @@ inputs:
     displayName: "Choose the month number of interest."
     defaults: 1
 
+  - id: skiprows
+    type: INT
+    required: false
+    description: Rows above the header row. Leave empty to auto-detect it.
+    displayName: "Rows to skip before the header (optional)."
+
 variables:
   staging_table: "public.formacion_staging"
   table:         "public.formacion"
   file:          "{{ inputs.data_processed }}_{{ inputs.year_of_interest }}_{{ inputs.month_of_interest }}"
+  source_path:   "gs://operations-raw-data_public-employment-pulse/{{ inputs.source_file ?? ('consolidado_cursos_' ~ (inputs.month_of_interest | numberFormat('00')) ~ '.xlsx') }}"
   month_name:    "{% set month_names = {1: 'january', 2: 'february', 3: 'march', 4: 'april', 5: 'may', 6: 'june', 7: 'july', 8: 'august', 9: 'september', 10: 'october', 11: 'november', 12: 'december'} %}{{ month_names[inputs.month_of_interest] }}"
-  month_padded:  "{{ '%02d' | format(inputs.month_of_interest) }}"
-
+  month_padded: "{{ inputs.month_of_interest < 10 ? '0' ~ inputs.month_of_interest : inputs.month_of_interest }}"
+  
 tasks:
 
   # ────────────────────────────────────────────────────────────────────────────
   # 1. INGEST & PROCESS
-  #    a) Lists every .xlsx under the GCS prefix (driven by data_processed)
-  #    b) Resolves the correct sheet per file via SHEET_MAP
-  #    c) Downloads, normalises, renames, cleans and concatenates them
-  #    d) Drops null-identity rows via filter_valid_records
-  #    e) Applies all population flags
+  #    a) Reads ONE Excel file from GCS with pd.read_excel (vars.source_path)
+  #    b) Finds the data sheet + header row by content (unless pinned by the
+  #       sheet_name / skiprows inputs)
+  #    c) Normalises, renames, keeps SELECT_COLUMNS
+  #    d) Cleans numero_de_documento, drops null-identity rows
+  #    e) Parses dates, age, gender, applies all population flags
   #    f) Writes <data_processed>_<year>_<month>.parquet + record_count.txt
   # ────────────────────────────────────────────────────────────────────────────
   - id: ingest_and_process
     type: io.kestra.plugin.scripts.python.Commands
-    docker:
-      image: python:3.11-slim
     description: >
-      List, download and concatenate all .xlsx files from the GCS bucket prefix,
-      then clean, validate and transform the combined DataFrame into a single parquet.
+      Read the month's Excel file from GCS, clean, validate and transform it
+      into a single parquet.
     taskRunner:
       type: io.kestra.plugin.core.runner.Process
     namespaceFiles:
@@ -54,9 +60,12 @@ tasks:
       include:
         - "formacion.py"
     beforeCommands:
-      - pip install pandas numpy openpyxl gcsfs pyarrow fastparquet google-auth --quiet
+      # gcsfs is not imported by formacion.py, but pandas needs it to open gs:// paths.
+      - pip install "pandas>=2.0" numpy openpyxl gcsfs pyarrow --quiet
     env:
-      GCS_BUCKET:     "operations-raw-data_public-employment-pulse/{{ inputs.data_processed }}"
+      GCS_FILE_PATH:  "{{ render(vars.source_path) }}"
+      SHEET_NAME:     "cursos_{{ vars.month_padded }}"
+      SKIPROWS:       "{{ inputs.skiprows ?? '' }}"
       MONTH:          "{{ inputs.month_of_interest }}"
       YEAR:           "{{ inputs.year_of_interest }}"
       DATA_PROCESSED: "{{ inputs.data_processed }}"
@@ -71,9 +80,9 @@ tasks:
   # ────────────────────────────────────────────────────────────────────────────
   - id: run_data_quality_tests
     type: io.kestra.plugin.scripts.python.Commands
-    docker:
-      image: python:3.11-slim
-    description: "Run pytest unit tests for the formacion transformation logic"
+    description: >
+      Run the unit tests for formacion.py plus data-quality checks on the
+      parquet produced by ingest_and_process.
     taskRunner:
       type: io.kestra.plugin.core.runner.Process
     namespaceFiles:
@@ -82,8 +91,14 @@ tasks:
         - "formacion.py"
         - "test_formacion.py"
         - "run_tests_formacion.py"
+    inputFiles:
+      output.parquet: "{{ outputs.ingest_and_process.outputFiles[inputs.data_processed ~ '_' ~ inputs.year_of_interest ~ '_' ~ inputs.month_of_interest ~ '.parquet'] }}"
+    env:
+      OUTPUT_PARQUET: "output.parquet"
+      MONTH:          "{{ inputs.month_of_interest }}"
+      YEAR:           "{{ inputs.year_of_interest }}"
     beforeCommands:
-      - pip install pandas numpy openpyxl pyarrow fastparquet pytest pytest-json-report --quiet
+      - pip install "pandas>=2.0" numpy openpyxl pyarrow pytest --quiet
     commands:
       - python run_tests_formacion.py
     outputFiles:
@@ -98,7 +113,7 @@ tasks:
     allowFailure: true
     from: "{{ kv('SENDER_EMAIL') }}"
     to:   "{{ kv('RECIPIENT_EMAILS') }}"
-    subject: "{% if outputs.run_data_quality_tests.exitCode == 0 %}Tests PASSED{% else %}Tests FAILED{% endif %} — {{ inputs.data_processed }} {{ inputs.month_of_interest }}/{{ inputs.year_of_interest }}"
+    subject: "{% if json(read(outputs.run_data_quality_tests.outputFiles['test_results.json'])).all_passed %}Tests PASSED{% else %}Tests FAILED{% endif %} — {{ inputs.data_processed }} {{ inputs.month_of_interest }}/{{ inputs.year_of_interest }}"
     htmlTextContent: |
       {% set results = json(read(outputs.run_data_quality_tests.outputFiles['test_results.json'])) %}
       <h2>
@@ -111,7 +126,9 @@ tasks:
         <strong>Run at:</strong> {{ results.run_at }}<br>
         <strong>Total:</strong> {{ results.total }} &nbsp;
         <strong>Passed:</strong> {{ results.passed }} &nbsp;
-        <strong>Failed:</strong> {{ results.failed }}
+        <strong>Failed:</strong> {{ results.failed }} &nbsp;
+        <strong>Skipped:</strong> {{ results.skipped }}<br>
+        <strong>Source file:</strong> {{ render(vars.source_path) }}
       </p>
       {% if not results.all_passed %}
       <h3 style="color:#cc0000;">Failed Tests</h3>
@@ -135,9 +152,16 @@ tasks:
     password:          "{{ kv('GMAIL_APP_PASSWORD') }}"
     transportStrategy: SMTP_TLS
 
+  # Stop before touching the database if any test failed (the e-mail above
+  # has already been sent with the details).
+  - id: stop_if_tests_failed
+    type: io.kestra.plugin.core.execution.Fail
+    condition: "{{ not json(read(outputs.run_data_quality_tests.outputFiles['test_results.json'])).all_passed }}"
+    errorMessage: "Data quality tests failed for {{ inputs.data_processed }} {{ inputs.month_of_interest }}/{{ inputs.year_of_interest }}. See the test report e-mail."
+
   - id: log_processing_complete
     type: io.kestra.plugin.core.log.Log
-    message: "{{ inputs.data_processed }} files ingested, processed and validated successfully"
+    message: "{{ render(vars.source_path) }} ingested, processed and validated successfully"
 
   # ────────────────────────────────────────────────────────────────────────────
   # 4. CREATE TABLES
@@ -207,10 +231,10 @@ tasks:
   # ────────────────────────────────────────────────────────────────────────────
   - id: load_data_to_staging
     type: io.kestra.plugin.scripts.python.Script
-    docker:
-      image: python:3.11-slim
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
     beforeCommands:
-      - pip install pandas sqlalchemy psycopg2-binary pyarrow fastparquet --quiet
+      - pip install "pandas>=2.0" sqlalchemy psycopg2-binary pyarrow --quiet
     inputFiles:
       data_file: "{{ outputs.ingest_and_process.outputFiles[inputs.data_processed ~ '_' ~ inputs.year_of_interest ~ '_' ~ inputs.month_of_interest ~ '.parquet'] }}"
     env:
@@ -283,7 +307,12 @@ tasks:
 
       for col in ["edad", "mes", "anio"]:
           if col in df.columns:
-              df[col] = pd.to_numeric(df[col], errors="coerce")
+              df[col] = pd.to_numeric(df[col], errors="coerce").astype("Int64")
+
+      # formacion.py now emits numero_de_documento as Int64; the DB column is
+      # VARCHAR(50), so send it as text ("1234567", not "1234567.0").
+      if "numero_de_documento" in df.columns:
+          df["numero_de_documento"] = df["numero_de_documento"].astype("Int64").astype("string")
 
       # Unwrap any accidental list/array cells
       for col in df.columns:
@@ -293,13 +322,12 @@ tasks:
                       lambda x: str(x) if isinstance(x, (list, np.ndarray)) else x
                   )
 
-      # pd.NA → None for proper SQL NULL insertion
-      for col in df.select_dtypes(include="object").columns:
-          df[col] = df[col].where(df[col].notna(), other=None)
-      df = df.replace({np.nan: None})
-
       db_cols = list(column_mapping.values())
       df = df[[c for c in db_cols if c in df.columns]]
+
+      # Every NaN / NaT / pd.NA → None for proper SQL NULL insertion
+      # (works for Int64, string and datetime columns alike).
+      df = df.astype(object).where(df.notna(), None)
 
       df.to_sql(
           "formacion_staging", engine,

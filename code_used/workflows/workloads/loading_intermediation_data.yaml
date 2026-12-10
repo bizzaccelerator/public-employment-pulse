@@ -238,7 +238,8 @@ tasks:
                 df[col] = pd.to_datetime(df[col], format='mixed', dayfirst=True, errors='coerce')
         
         # Handle numeric columns
-        numeric_columns = ['puestos_de_trabajo_en_plataforma', 'hojas_de_vida_remitidas', 'edad', 'semana_publicacion_vacante', 'anio_publicacion_vacante']
+        numeric_columns = ['item', 'colocado', 'puestos_de_trabajo_en_plataforma', 'hojas_de_vida_remitidas',
+                           'edad', 'semana_publicacion_vacante', 'anio_publicacion_vacante']
         for col in numeric_columns:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors='coerce')

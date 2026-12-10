@@ -1,743 +1,377 @@
+# test_formacion.py
 """
-test_formacion.py
-=================
-Unit tests for the formacion.py transformation pipeline.
+Tests for the formacion pipeline.
 
-Covers:
-  - resolve_sheet               : sheet-name resolution from SHEET_MAP
-  - ingest_from_gcs             : list + download + concat (GCS mocked)
-  - normalize_column_names      : whitespace / casing / underscore rules
-  - classify_age / clean_edad   : age parsing and bucket assignment
-  - lowercase_string_columns    : object column lowercasing
-  - clean_genero                : gender mapping
-  - flag_population             : generic population flag helper
-  - flag_discapacidad           : disability pattern classification
-  - add_population_flags        : end-to-end flag orchestration
+Two groups:
+  1. Unit tests for the transformation logic in formacion.py. They build small
+     in-memory DataFrames / a temporary .xlsx, so they need no GCS access.
+  2. Data-quality tests on the parquet produced by the ingest_and_process
+     task. They run only when OUTPUT_PARQUET points to that file (Kestra sets
+     it); otherwise they are skipped.
+
+Run locally:
+    pytest test_formacion.py -v
+    OUTPUT_PARQUET=formacion_2026_2.parquet MONTH=2 YEAR=2026 pytest test_formacion.py -v
 """
 
-import io
-import pytest
-import pandas as pd
+import os
+
 import numpy as np
-from unittest.mock import MagicMock, patch, call
+import pandas as pd
+import pytest
 
-from code_used.snippets_support.workload.formacion import (
-    resolve_sheet,
-    ingest_from_gcs,
-    normalize_column_names,
-    classify_age,
-    clean_edad,
-    lowercase_string_columns,
-    clean_genero,
-    filter_valid_records,
-    flag_population,
-    flag_discapacidad,
-    add_population_flags,
-    SHEET_MAP,
-    RENAME_DICT,
-    SELECT_COLUMNS,
-    GENERO_MAPPING,
-    DISCAPACIDAD_PATTERNS,
+import formacion as f
+
+
+# ── Fixtures ──────────────────────────────────────────────────────────────────
+
+RAW_HEADERS = {
+    "Número de documento": [1234567.0, "1.234.567", " CC 98765", "abc", None],
+    "NOMBRE COMPLETO": ["Ana Pérez", "LUIS GÓMEZ", "Eva Ruiz", "X", "Y"],
+    "Tipo de documento": ["CC", "Permiso por Protección Temporal", "CC", "CC", "CC"],
+    "Género": ["Femenino", "MASCULINO", "Intersexual", "Femenino", "Masculino"],
+    "Edad": ["30 años", 41, "17", None, "x"],
+    "Fecha de registro": ["05/03/2026", "2026-03-07 10:00", "13/12/2025", "x", None],
+    "Fecha de nacimiento": ["01/02/1990", "1985-06-15", "20/10/2008", None, None],
+    "Tipo de población": [
+        "Víctima de violencia de género",
+        "Migrante",
+        "NARP (Negro, Afrocolombiano, Raizal o Palenquero)",
+        "Víctima del conflicto armado",
+        "Reincorporado",
+    ],
+    "¿Tiene alguna discapacidad?": ["Física", None, "Cognitiva", None, "Visual"],
+    "Indique el curso al que desea inscribirse": ["Excel", "Cocina", "Inglés", "Excel", "Excel"],
+    # Mixed numbers + text: the shape that broke to_parquet in production.
+    "Celular": [3001098644, "300 1098644", "300-109-8644 / 315 777 8888", None, ""],
+    "SISE": [12, "abc", None, 3.5, "x"],
+}
+
+
+@pytest.fixture
+def sample_xlsx(tmp_path):
+    """Workbook with a summary sheet first and two title rows above the header."""
+    path = tmp_path / "consolidado_cursos_03.xlsx"
+    with pd.ExcelWriter(path, engine="openpyxl") as w:
+        pd.DataFrame({"resumen": [1, 2]}).to_excel(w, sheet_name="Resumen", index=False)
+        pd.DataFrame([["REPORTE DE INSCRITOS"], [""]]).to_excel(
+            w, sheet_name="cursos_03", index=False, header=False
+        )
+        pd.DataFrame(RAW_HEADERS).to_excel(
+            w, sheet_name="cursos_03", index=False, startrow=2
+        )
+    return str(path)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 1. UNIT TESTS
+# ═════════════════════════════════════════════════════════════════════════════
+
+# ── Column names ─────────────────────────────────────────────────────────────
+
+def test_normalize_column_names():
+    df = pd.DataFrame(columns=["  Número de\ndocumento ", "Fecha  de   registro"])
+    df = f.normalize_column_names(df)
+    assert list(df.columns) == ["número_de_documento", "fecha_de_registro"]
+
+
+def test_rename_dict_course_header():
+    assert f.RENAME_DICT["indique_el_curso_al_que_desea_inscribirse"] == "curso_inscrito"
+
+
+def test_rename_dict_targets_are_selected():
+    """Every rename target must survive the SELECT_COLUMNS filter."""
+    missing = set(f.RENAME_DICT.values()) - set(f.SELECT_COLUMNS)
+    assert not missing, f"Renamed but never selected: {missing}"
+
+
+def test_select_columns_has_no_duplicates():
+    assert len(f.SELECT_COLUMNS) == len(set(f.SELECT_COLUMNS))
+
+
+# ── Sheet / header detection ─────────────────────────────────────────────────
+
+def test_resolve_sheet_and_header_finds_data_sheet_and_row():
+    peeks = {
+        "Resumen": pd.DataFrame([["total", 10]]),
+        "datos": pd.DataFrame([
+            ["REPORTE", None],
+            [None, None],
+            ["Número de documento", "Nombre completo"],
+            [123, "ana"],
+        ]),
+    }
+    assert f.resolve_sheet_and_header(peeks, f.RENAME_DICT) == ("datos", 2)
+
+
+def test_resolve_sheet_and_header_raises_when_not_found():
+    peeks = {"Resumen": pd.DataFrame([["total", 10]])}
+    with pytest.raises(ValueError, match="Could not identify"):
+        f.resolve_sheet_and_header(peeks, f.RENAME_DICT)
+
+
+def test_resolve_sheet_and_header_respects_pinned_skiprows():
+    peeks = {"datos": pd.DataFrame([
+        ["Número de documento", "Nombres"],
+        ["Número de documento", "Nombres"],
+    ])}
+    assert f.resolve_sheet_and_header(peeks, f.RENAME_DICT, skiprows=1) == ("datos", 1)
+
+
+# ── Ingestion (local path, same read_excel code path as gs://) ───────────────
+
+def test_ingest_autodetects_sheet_and_header(sample_xlsx):
+    df = f.ingest_from_gcs(sample_xlsx, f.RENAME_DICT)
+    assert len(df) == 5
+    assert {"numero_de_documento", "nombres", "curso_inscrito"} <= set(df.columns)
+    assert set(df.columns) <= set(f.SELECT_COLUMNS)
+
+
+def test_ingest_with_pinned_sheet_and_skiprows(sample_xlsx):
+    df = f.ingest_from_gcs(sample_xlsx, f.RENAME_DICT, sheet_name="cursos_03", skiprows=2)
+    assert len(df) == 5
+
+
+def test_ingest_wrong_sheet_raises(sample_xlsx):
+    with pytest.raises(ValueError):
+        f.ingest_from_gcs(sample_xlsx, f.RENAME_DICT, sheet_name="Resumen")
+
+
+# ── numero_de_documento ──────────────────────────────────────────────────────
+
+def test_clean_numero_documento():
+    df = pd.DataFrame({"numero_de_documento": [
+        1234567.0, "1.234.567", " CC 98765", "1,234,567", "abc", None,
+    ]})
+    out = f.clean_numero_documento(df)["numero_de_documento"]
+    assert str(out.dtype) == "Int64"
+    assert out.iloc[:4].tolist() == [1234567, 1234567, 98765, 1234567]
+    assert out.iloc[4:].isna().all()
+
+
+def test_clean_numero_documento_missing_column_is_noop():
+    df = pd.DataFrame({"x": [1]})
+    assert f.clean_numero_documento(df).equals(df)
+
+
+# ── Validation ───────────────────────────────────────────────────────────────
+
+def test_filter_valid_records_splits_rows():
+    df = pd.DataFrame({
+        "numero_de_documento": pd.array([1, pd.NA, 3, 4], dtype="Int64"),
+        "nombres": ["ana", "luis", "   ", "eva"],
+    })
+    valid, invalid = f.filter_valid_records(df)
+    assert valid["numero_de_documento"].tolist() == [1, 4]
+    assert len(valid) + len(invalid) == len(df)
+
+
+# ── Dates ────────────────────────────────────────────────────────────────────
+
+def test_cast_datetime_columns_dayfirst_and_iso():
+    df = pd.DataFrame({"fecha_de_registro": [
+        "05/03/2026", "2026-03-07 10:00", pd.Timestamp("2026-03-09"),
+        "13/12/2025", "no es fecha", None,
+    ]})
+    out = f.cast_datetime_columns(df, ["fecha_de_registro"])["fecha_de_registro"]
+    assert out.iloc[0] == pd.Timestamp("2026-03-05")
+    assert out.iloc[1] == pd.Timestamp("2026-03-07 10:00")   # not 3 July
+    assert out.iloc[2] == pd.Timestamp("2026-03-09")
+    assert out.iloc[3] == pd.Timestamp("2025-12-13")
+    assert out.iloc[4:].isna().all()
+
+
+# ── Age ──────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("age,label", [
+    (0, np.nan), (17, "< 18"), (18, "18-28"), (28, "18-28"), (29, "29-39"),
+    (40, "40-49"), (50, "50-59"), (59, "50-59"), (60, "> 60"), (95, "> 60"),
+])
+def test_classify_age(age, label):
+    result = f.classify_age(age)
+    if isinstance(label, float):
+        assert pd.isna(result)
+    else:
+        assert result == label
+
+
+def test_clean_edad():
+    df = pd.DataFrame({"edad": ["30 años", 41, "17", None, "x"]})
+    out = f.clean_edad(df)
+    assert out["edad"].iloc[:3].tolist() == [30, 41, 17]
+    assert out["edad"].iloc[3:].isna().all()
+    assert out["rango_de_edad"].iloc[:3].tolist() == ["29-39", "40-49", "< 18"]
+
+
+# ── Strings / gender ─────────────────────────────────────────────────────────
+
+def test_lowercase_string_columns_keeps_non_strings():
+    df = pd.DataFrame({"mixed": ["ABC", 300, None], "txt": ["Hola", "MUNDO", "x"]})
+    out = f.lowercase_string_columns(df)
+    assert out["mixed"].tolist()[:2] == ["abc", 300]
+    assert out["txt"].tolist() == ["hola", "mundo", "x"]
+
+
+def test_clean_genero():
+    df = pd.DataFrame({"género": ["Masculino", "femenino", "INTERSEXUAL", "otro"]})
+    out = f.clean_genero(df, f.GENERO_MAPPING)
+    assert out["género"].tolist() == ["m", "f", "i", "otro"]
+
+
+# ── Phones / parquet safety ──────────────────────────────────────────────────
+
+@pytest.mark.parametrize("raw,expected", [
+    (3001098644, "3001098644"),
+    (3001098644.0, "3001098644"),
+    ("300 1098644", "3001098644"),
+    ("(300) 109-8644", "3001098644"),
+    ("300-109-8644 / 315 777 8888", "3001098644/3157778888"),
+    ("n/a", None),
+    ("", None),
+    (None, None),
+    (np.nan, None),
+])
+def test_clean_phone(raw, expected):
+    assert f._clean_phone(raw) == expected
+
+
+def test_clean_phone_columns_produces_text():
+    df = pd.DataFrame({"celular": [3001098644, "300 1098644", None]})
+    out = f.clean_phone_columns(df)["celular"]
+    assert out.tolist()[:2] == ["3001098644", "3001098644"]
+    assert pd.isna(out.iloc[2])
+
+
+def test_make_parquet_safe_casts_mixed_columns(tmp_path):
+    df = pd.DataFrame({
+        "mixed": pd.Series([12, "abc", None, 3.5], dtype=object),
+        "clean_txt": ["a", "b", None, "d"],
+        "num": [1, 2, 3, 4],
+    })
+    out = f.make_parquet_safe(df)
+    assert out["mixed"].tolist()[:2] == ["12", "abc"]
+    assert pd.isna(out["mixed"].iloc[2])
+    assert out["num"].dtype == df["num"].dtype
+    out.to_parquet(tmp_path / "x.parquet", index=False)      # must not raise
+
+
+# ── Population flags ─────────────────────────────────────────────────────────
+
+def test_add_population_flags():
+    df = pd.DataFrame({
+        "tipo_de_población": [
+            "víctima de violencia de género",
+            "víctima del conflicto armado",
+            "migrante",
+            "narp (negro, afrocolombiano, raizal o palenquero)",
+            "reincorporado",
+            None,
+        ],
+        "tipo_de_documento": ["cc", "cc", "cc", "cc", "cc", "permiso por protección temporal"],
+        "tipo_discapacidad": ["física", "cognitiva", "visual", None, "psicosocial", "otra discapacidad"],
+    })
+    out = f.add_population_flags(df)
+    assert out.loc[0, "vvg"] == "vvg"
+    assert out.loc[1, "vca"] == "vca"
+    assert out.loc[2, "migrante"] == "Migrante o Retornado"
+    assert out.loc[5, "migrante"] == "Migrante o Retornado"     # via document type
+    assert out.loc[3, "grupos_etnicos"] == "Grupos etnicos"
+    assert out.loc[4, "reincorporados"] == "reincorporados"
+    assert out["discapacidad"].tolist()[:3] == ["Física", "Cognitiva o Intelectual", "Visual"]
+    assert pd.isna(out.loc[3, "discapacidad"])
+    assert out.loc[4, "discapacidad"] == "Psicosocial"
+    assert out.loc[5, "discapacidad"] == "Discapacidad"         # catch-all
+    assert pd.isna(out.loc[0, "vca"])                           # NA, not "nan"
+
+
+# ── End to end ───────────────────────────────────────────────────────────────
+
+def test_run_pipeline_end_to_end(sample_xlsx):
+    out = f.run_pipeline(sample_xlsx, month=3, year=2026)
+    # "abc" and None document numbers are dropped
+    assert len(out) == 3
+    assert out["numero_de_documento"].tolist() == [1234567, 1234567, 98765]
+    assert (out["mes"] == 3).all() and (out["anio"] == 2026).all()
+    assert out["género"].tolist() == ["f", "m", "i"]
+    assert out["nombres"].tolist() == ["ana pérez", "luis gómez", "eva ruiz"]
+    assert out.loc[1, "fecha_de_registro"] == pd.Timestamp("2026-03-07 10:00")
+    assert "_source_file" not in out.columns
+    assert out["celular"].tolist() == ["3001098644", "3001098644", "3001098644/3157778888"]
+
+
+def test_run_pipeline_output_writes_parquet(sample_xlsx, tmp_path):
+    out = f.run_pipeline(sample_xlsx, month=3, year=2026)
+    path = tmp_path / "out.parquet"
+    out.to_parquet(path, index=False)
+    assert len(pd.read_parquet(path)) == len(out)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 2. DATA-QUALITY TESTS ON THE PRODUCED PARQUET
+# ═════════════════════════════════════════════════════════════════════════════
+
+OUTPUT_PARQUET = os.environ.get("OUTPUT_PARQUET")
+needs_output = pytest.mark.skipif(
+    not OUTPUT_PARQUET or not os.path.exists(OUTPUT_PARQUET),
+    reason="OUTPUT_PARQUET not set or file missing",
 )
 
 
-# ===========================================================================
-# Helpers
-# ===========================================================================
+@pytest.fixture(scope="module")
+def output_df():
+    return pd.read_parquet(OUTPUT_PARQUET)
 
-def _make_excel_bytes(df: pd.DataFrame, sheet_name: str = "Sheet1") -> bytes:
-    """Serialise *df* to an in-memory .xlsx byte string."""
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df.to_excel(writer, sheet_name=sheet_name, index=False)
-    return buf.getvalue()
 
+@needs_output
+def test_output_not_empty(output_df):
+    assert len(output_df) > 0
 
-def _fake_excel_file(sheet_names: list[str]) -> pd.ExcelFile:
-    """Return a minimal pd.ExcelFile stub with a known sheet_names list."""
-    stub = MagicMock(spec=pd.ExcelFile)
-    stub.sheet_names = sheet_names
-    return stub
 
+@needs_output
+def test_output_has_required_columns(output_df):
+    required = {"numero_de_documento", "nombres", "mes", "anio", "rango_de_edad"}
+    assert required <= set(output_df.columns), required - set(output_df.columns)
 
-# ===========================================================================
-# Shared fixtures
-# ===========================================================================
 
-@pytest.fixture
-def base_df():
-    """
-    Four-row DataFrame that covers every cleaning and flagging path.
+@needs_output
+def test_output_no_null_identity(output_df):
+    assert output_df["numero_de_documento"].notna().all()
+    assert output_df["nombres"].astype(str).str.strip().ne("").all()
 
-    Reflects the actual Excel form columns defined in SELECT_COLUMNS.
-    NOTE: string values are already lowercase because in the real pipeline
-    lowercase_string_columns() runs BEFORE add_population_flags().
-    Tests that call add_population_flags() directly must therefore supply
-    pre-lowercased data so the pattern matches behave correctly.
 
-    Notable columns NOT present:
-      - apellidos: the form uses "nombre_completo" (→ "nombres"), not separate fields.
-      - localidad: not collected by the form.
+@needs_output
+def test_output_documento_is_numeric(output_df):
+    assert pd.api.types.is_integer_dtype(output_df["numero_de_documento"])
 
-      row 0 — valid, VVG population, physical disability
-      row 1 — valid, migrant via tipo_de_documento, ethnic group
-      row 2 — valid, VCA (armed conflict), reintegrated
-      row 3 — valid, no special population markers
-    """
-    return pd.DataFrame({
-        "tipo_de_documento":   ["CC", "permiso especial de permanencia", "CC", "CC"],
-        "numero_de_documento": ["111", "222", "333", "444"],
-        "nombres":             ["ana", "luis", "rosa", "pedro"],
-        "edad":                ["25", "30 años", "45", "17"],
-        "género":              ["masculino", "femenino", "masculino", "femenino"],
-        "tipo_de_población":   [
-            "víctima de violencia",
-            "narp (negro, afrocolombiano, raizal o palenquero)",
-            "conflicto armado",
-            "ninguna",
-        ],
-        "tipo_discapacidad": [
-            "discapacidad física",
-            "sin discapacidad",
-            "discapacidad visual",
-            "",
-        ],
-        "email":              ["ana@mail.com", "luis@mail.com", "rosa@mail.com", "pedro@mail.com"],
-        "celular":            ["3001111", "3002222", "3003333", "3004444"],
-        "municipio_de_residencia": ["barranquilla"] * 4,
-        "sise":               [None, None, None, None],
-        "adjudicado":         [None, None, None, None],
-        "asistencia":         [None, None, None, None],
-    })
 
+@needs_output
+def test_output_mes_anio_match_run(output_df):
+    month, year = os.environ.get("MONTH"), os.environ.get("YEAR")
+    if month:
+        assert (output_df["mes"] == int(month)).all()
+    if year:
+        assert (output_df["anio"] == int(year)).all()
 
-@pytest.fixture
-def flag_df():
-    """Factory: builds a one-row DataFrame for population-flag tests."""
-    def _make(poblacion: str = "", doc: str = "CC"):
-        return pd.DataFrame({
-            "tipo_de_población": [poblacion],
-            "tipo_de_documento": [doc],
-            "tipo_discapacidad": [""],
-        })
-    return _make
 
+@needs_output
+def test_output_genero_values(output_df):
+    if "género" not in output_df.columns:
+        pytest.skip("género column absent")
+    allowed = set(f.GENERO_MAPPING.values())
+    unexpected = set(output_df["género"].dropna()) - allowed
+    assert not unexpected, f"Unmapped gender values: {unexpected}"
 
-@pytest.fixture
-def discapacidad_df():
-    """Factory: builds a one-row DataFrame for disability-classification tests."""
-    def _make(text: str = ""):
-        return pd.DataFrame({"tipo_discapacidad": [text]})
-    return _make
 
+@needs_output
+def test_output_rango_de_edad_values(output_df):
+    allowed = {"< 18", "18-28", "29-39", "40-49", "50-59", "> 60"}
+    unexpected = set(output_df["rango_de_edad"].dropna()) - allowed
+    assert not unexpected, f"Unexpected age buckets: {unexpected}"
 
-# ===========================================================================
-# RESOLVE_SHEET
-# ===========================================================================
 
-class TestResolveSheet:
-
-    def test_known_keyword_returns_mapped_sheet(self):
-        xl = _fake_excel_file(["Matriculados ATENCION MEDIOS DI", "Hoja2"])
-        result = resolve_sheet("INSCRITOS CURSO ATENCION AL CLIENTE.xlsx", xl)
-        assert result == "Matriculados ATENCION MEDIOS DI"
-
-    def test_bisuteria_keyword_returns_hoja1(self):
-        xl = _fake_excel_file(["Hoja1", "Hoja2"])
-        result = resolve_sheet("INSCRITOS CURSO BISUTERIA GRUPO 2.xlsx", xl)
-        assert result == "Hoja1"
-
-    def test_fallback_to_first_sheet_when_no_keyword_matches(self):
-        xl = _fake_excel_file(["Data", "Summary"])
-        result = resolve_sheet("INSCRITOS CURSO COCINA.xlsx", xl)
-        assert result == "Data"
-
-    def test_fallback_when_mapped_sheet_not_present_in_file(self):
-        # keyword matches but the expected sheet name is absent in this file
-        xl = _fake_excel_file(["Hoja1", "Hoja2"])
-        result = resolve_sheet("INSCRITOS CURSO ATENCION AL CLIENTE.xlsx", xl)
-        assert result == "Hoja1"   # falls back to DEFAULT_SHEET_INDEX
-
-    def test_case_insensitive_keyword_match(self):
-        xl = _fake_excel_file(["Hoja1"])
-        result = resolve_sheet("INSCRITOS BISUTERIA AVANZADA.xlsx", xl)
-        assert result == "Hoja1"
-
-    def test_returns_string(self):
-        xl = _fake_excel_file(["Sheet1"])
-        assert isinstance(resolve_sheet("any_file.xlsx", xl), str)
-
-
-# ===========================================================================
-# SELECT_COLUMNS — constant correctness
-# ===========================================================================
-
-class TestSelectColumns:
-
-    EXPECTED_COLUMNS = {
-        "adjudicado", "autorizacion_datos", "fecha_de_registro",
-        "nombres", "tipo_de_documento", "numero_de_documento",
-        "asistencia", "telefono", "cursos_previos_co", "sise",
-        "país_de_nacimiento", "departamento_de_nacimiento", "ciudad_de_nacimiento",
-        "fecha_de_nacimiento", "edad", "género",
-        "direccion_residencia", "barrio", "municipio_de_residencia",
-        "email", "celular", "celular_adicional",
-        "formacion", "tipo_de_población", "tipo_discapacidad",
-        "curso_inscrito", "anexo_cedula",
-    }
-
-    def test_select_columns_is_list(self):
-        assert isinstance(SELECT_COLUMNS, list)
-
-    def test_select_columns_has_expected_count(self):
-        assert len(SELECT_COLUMNS) == 27
-
-    def test_select_columns_contains_all_expected(self):
-        missing = self.EXPECTED_COLUMNS - set(SELECT_COLUMNS)
-        assert not missing, f"Missing from SELECT_COLUMNS: {missing}"
-
-    def test_select_columns_has_no_unexpected(self):
-        extra = set(SELECT_COLUMNS) - self.EXPECTED_COLUMNS
-        assert not extra, f"Unexpected entries in SELECT_COLUMNS: {extra}"
-
-    def test_no_duplicates(self):
-        assert len(SELECT_COLUMNS) == len(set(SELECT_COLUMNS))
-
-    def test_apellidos_not_in_select_columns(self):
-        """apellidos is not a field in the Excel form — must not be selected."""
-        assert "apellidos" not in SELECT_COLUMNS
-
-    def test_localidad_not_in_select_columns(self):
-        """localidad is not collected by the form — must not be selected."""
-        assert "localidad" not in SELECT_COLUMNS
-
-    def test_nombre_completo_not_in_select_columns(self):
-        """The raw header is renamed to 'nombres' by RENAME_DICT — not kept as-is."""
-        assert "nombre_completo" not in SELECT_COLUMNS
-
-    def test_renamed_targets_present(self):
-        """Verify RENAME_DICT targets (not raw keys) are in SELECT_COLUMNS."""
-        for renamed in ["autorizacion_datos", "cursos_previos_co", "email",
-                        "formacion", "tipo_discapacidad", "anexo_cedula",
-                        "curso_inscrito", "numero_de_documento", "nombres", "telefono"]:
-            assert renamed in SELECT_COLUMNS, f"Renamed column '{renamed}' must be in SELECT_COLUMNS"
-
-    def test_género_kept_accented_for_clean_genero(self):
-        """clean_genero() looks for the accented 'género' — must stay accented in SELECT_COLUMNS."""
-        assert "género" in SELECT_COLUMNS
-        assert "genero" not in SELECT_COLUMNS
-
-    def test_tipo_de_población_kept_accented_for_flag_population(self):
-        """flag_population() uses 'tipo_de_población' accented — must stay accented."""
-        assert "tipo_de_población" in SELECT_COLUMNS
-        assert "tipo_de_poblacion" not in SELECT_COLUMNS
-
-
-# ===========================================================================
-# INGEST_FROM_GCS  (GCS filesystem fully mocked — no network calls)
-# ===========================================================================
-
-class TestIngestFromGcs:
-    """
-    All GCS I/O is replaced with MagicMocks so these tests run offline.
-    The mock fs.glob() returns two fake paths; fs.open() returns in-memory
-    Excel bytes built from minimal DataFrames that share a subset of columns.
-    """
-
-    # --- Shared columns present in every fixture file ---
-    COMMON_COLS = ["tipo_de_documento", "nombres", "edad"]
-
-    def _build_mock_fs(self, file_specs: list[tuple[str, pd.DataFrame, str]]):
-        """
-        Build a MagicMock GCSFileSystem given a list of
-        (gcs_path, dataframe, sheet_name) tuples.
-        """
-        fs = MagicMock()
-        paths = [spec[0] for spec in file_specs]
-        fs.glob.return_value = paths
-
-        def _open_side_effect(path, mode):
-            for gcs_path, df, sheet_name in file_specs:
-                if path == gcs_path:
-                    excel_bytes = _make_excel_bytes(df, sheet_name)
-                    ctx = MagicMock()
-                    ctx.__enter__ = MagicMock(return_value=io.BytesIO(excel_bytes))
-                    ctx.__exit__ = MagicMock(return_value=False)
-                    return ctx
-            raise FileNotFoundError(path)
-
-        fs.open.side_effect = _open_side_effect
-        return fs
-
-    def test_returns_dataframe(self):
-        df1 = pd.DataFrame({"tipo_de_documento": ["CC"], "nombres": ["Ana"], "edad": [25], "extra_a": ["x"]})
-        df2 = pd.DataFrame({"tipo_de_documento": ["PA"], "nombres": ["Luis"], "edad": [30], "extra_b": ["y"]})
-        fs  = self._build_mock_fs([
-            ("bucket/prefix/file1.xlsx", df1, "Hoja1"),
-            ("bucket/prefix/file2.xlsx", df2, "Hoja1"),
-        ])
-        result = ingest_from_gcs("bucket/prefix", fs, {}, skiprows=0)
-        assert isinstance(result, pd.DataFrame)
-
-    def test_columns_outside_select_columns_are_dropped(self):
-        """
-        After the outer join, ingest_from_gcs restricts the result to
-        SELECT_COLUMNS.  Columns that appear in the Excel files but are NOT
-        in SELECT_COLUMNS must be silently dropped.
-        """
-        # Build two files where "noise_col" is not in SELECT_COLUMNS
-        df1 = pd.DataFrame({"tipo_de_documento": ["CC"],  "nombres": ["Ana"],  "edad": [25], "noise_col": ["x"]})
-        df2 = pd.DataFrame({"tipo_de_documento": ["PA"],  "nombres": ["Luis"], "edad": [30], "noise_col": ["y"]})
-        fs  = self._build_mock_fs([
-            ("bucket/prefix/file1.xlsx", df1, "Hoja1"),
-            ("bucket/prefix/file2.xlsx", df2, "Hoja1"),
-        ])
-        result = ingest_from_gcs("bucket/prefix", fs, {}, skiprows=0)
-        assert "noise_col" not in result.columns, \
-            "Columns not in SELECT_COLUMNS must be dropped by ingest_from_gcs"
-
-    def test_select_columns_present_in_files_are_kept(self):
-        """
-        Columns that ARE in SELECT_COLUMNS and exist in the files must survive.
-        """
-        # Use a minimal subset of SELECT_COLUMNS that will pass the common-col check
-        df1 = pd.DataFrame({"tipo_de_documento": ["CC"],  "nombres": ["Ana"],  "edad": [25], "celular": ["300"]})
-        df2 = pd.DataFrame({"tipo_de_documento": ["PA"],  "nombres": ["Luis"], "edad": [30], "celular": ["301"]})
-        fs  = self._build_mock_fs([
-            ("bucket/prefix/file1.xlsx", df1, "Hoja1"),
-            ("bucket/prefix/file2.xlsx", df2, "Hoja1"),
-        ])
-        result = ingest_from_gcs("bucket/prefix", fs, {}, skiprows=0)
-        # All four of these are in SELECT_COLUMNS
-        for col in ["tipo_de_documento", "nombres", "edad", "celular"]:
-            assert col in result.columns, f"SELECT_COLUMNS column '{col}' must be kept"
-
-    def test_file_specific_select_column_nan_filled(self):
-        """
-        When a SELECT_COLUMNS column is present in only one file, the rows
-        from the other file should have NaN for that column.
-        """
-        # "sise" is in SELECT_COLUMNS; "celular_adicional" is also in SELECT_COLUMNS
-        df1 = pd.DataFrame({"tipo_de_documento": ["CC"],  "nombres": ["Ana"],  "sise": ["S1"]})
-        df2 = pd.DataFrame({"tipo_de_documento": ["PA"],  "nombres": ["Luis"], "celular_adicional": ["999"]})
-        fs  = self._build_mock_fs([
-            ("bucket/prefix/file1.xlsx", df1, "Hoja1"),
-            ("bucket/prefix/file2.xlsx", df2, "Hoja1"),
-        ])
-        result = ingest_from_gcs("bucket/prefix", fs, {}, skiprows=0)
-        # file1 row: celular_adicional is NaN; file2 row: sise is NaN
-        if "sise" in result.columns and "celular_adicional" in result.columns:
-            ana_row  = result.loc[result["nombres"] == "Ana"]
-            luis_row = result.loc[result["nombres"] == "Luis"]
-            assert pd.isna(ana_row["celular_adicional"].iloc[0])
-            assert pd.isna(luis_row["sise"].iloc[0])
-
-    def test_row_count_equals_sum_of_all_files(self):
-        df1 = pd.DataFrame({"tipo_de_documento": ["CC", "CC"], "nombres": ["A", "B"], "edad": [20, 25]})
-        df2 = pd.DataFrame({"tipo_de_documento": ["PA"],        "nombres": ["C"],      "edad": [30]})
-        fs  = self._build_mock_fs([
-            ("bucket/prefix/file1.xlsx", df1, "Hoja1"),
-            ("bucket/prefix/file2.xlsx", df2, "Hoja1"),
-        ])
-        result = ingest_from_gcs("bucket/prefix", fs, {}, skiprows=0)
-        assert len(result) == 3
-
-    def test_source_file_column_is_dropped_from_output(self):
-        df1 = pd.DataFrame({"col_a": ["x"], "col_b": [1]})
-        df2 = pd.DataFrame({"col_a": ["y"], "col_b": [2]})
-        fs  = self._build_mock_fs([
-            ("bucket/prefix/file1.xlsx", df1, "Hoja1"),
-            ("bucket/prefix/file2.xlsx", df2, "Hoja1"),
-        ])
-        result = ingest_from_gcs("bucket/prefix", fs, {}, skiprows=0)
-        assert "_source_file" not in result.columns
-
-    def test_rename_dict_applied(self):
-        raw_col = "correo_electrónico_@"
-        df1 = pd.DataFrame({raw_col: ["a@a.com"], "nombres": ["Ana"]})
-        df2 = pd.DataFrame({raw_col: ["b@b.com"], "nombres": ["Luis"]})
-        rename = {raw_col: "email"}
-        fs   = self._build_mock_fs([
-            ("bucket/prefix/file1.xlsx", df1, "Hoja1"),
-            ("bucket/prefix/file2.xlsx", df2, "Hoja1"),
-        ])
-        result = ingest_from_gcs("bucket/prefix", fs, rename, skiprows=0)
-        assert "email" in result.columns
-        assert raw_col not in result.columns
-
-    def test_raises_file_not_found_when_bucket_empty(self):
-        fs = MagicMock()
-        fs.glob.return_value = []
-        with pytest.raises(FileNotFoundError, match="No .xlsx files found"):
-            ingest_from_gcs("empty/prefix", fs, {})
-
-    def test_raises_value_error_when_no_common_columns(self):
-        df1 = pd.DataFrame({"only_in_1": ["x"]})
-        df2 = pd.DataFrame({"only_in_2": ["y"]})
-        fs  = self._build_mock_fs([
-            ("bucket/prefix/file1.xlsx", df1, "Hoja1"),
-            ("bucket/prefix/file2.xlsx", df2, "Hoja1"),
-        ])
-        with pytest.raises(ValueError, match="No common columns"):
-            ingest_from_gcs("bucket/prefix", fs, {}, skiprows=0)
-
-    def test_glob_called_with_xlsx_pattern(self):
-        fs = MagicMock()
-        fs.glob.return_value = []
-        with pytest.raises(FileNotFoundError):
-            ingest_from_gcs("my-bucket/formacion", fs, {})
-        fs.glob.assert_called_once_with("my-bucket/formacion/*.xlsx")
-
-
-# ===========================================================================
-# COLUMN NORMALISATION
-# ===========================================================================
-
-class TestNormalizeColumnNames:
-
-    def test_lowercases_columns(self):
-        df = pd.DataFrame(columns=["Nombre", "APELLIDO"])
-        assert list(normalize_column_names(df).columns) == ["nombre", "apellido"]
-
-    def test_replaces_spaces_with_underscores(self):
-        df = pd.DataFrame(columns=["primer nombre", "segundo apellido"])
-        assert list(normalize_column_names(df).columns) == ["primer_nombre", "segundo_apellido"]
-
-    def test_strips_leading_trailing_whitespace(self):
-        df = pd.DataFrame(columns=["  nombre  ", " edad "])
-        assert list(normalize_column_names(df).columns) == ["nombre", "edad"]
-
-    def test_collapses_multiple_spaces(self):
-        df = pd.DataFrame(columns=["primer   nombre"])
-        assert list(normalize_column_names(df).columns) == ["primer_nombre"]
-
-    def test_removes_carriage_returns(self):
-        df = pd.DataFrame(columns=["primer\rnombre"])
-        assert list(normalize_column_names(df).columns) == ["primer_nombre"]
-
-    def test_removes_newlines(self):
-        df = pd.DataFrame(columns=["primer\nnombre"])
-        assert list(normalize_column_names(df).columns) == ["primer_nombre"]
-
-    def test_does_not_mutate_row_data(self):
-        df = pd.DataFrame({"Nombre": ["Ana", "Luis"]})
-        result = normalize_column_names(df)
-        assert list(result["nombre"]) == ["Ana", "Luis"]
-
-    def test_returns_dataframe(self):
-        assert isinstance(normalize_column_names(pd.DataFrame(columns=["Col A"])), pd.DataFrame)
-
-
-# ===========================================================================
-# AGE CLASSIFICATION
-# ===========================================================================
-
-class TestClassifyAge:
-
-    @pytest.mark.parametrize("age,expected", [
-        (5,   "< 18"),
-        (17,  "< 18"),
-        (18,  "18-28"),
-        (28,  "18-28"),
-        (29,  "29-39"),
-        (39,  "29-39"),
-        (40,  "40-49"),
-        (49,  "40-49"),
-        (50,  "50-59"),
-        (59,  "50-59"),
-        (60,  "> 60"),
-        (80,  "> 60"),
-        (120, "> 60"),
-    ])
-    def test_age_bucket_assignment(self, age, expected):
-        assert classify_age(age) == expected
-
-    def test_zero_returns_nan(self):
-        assert pd.isna(classify_age(0))
-
-    def test_negative_returns_nan(self):
-        assert pd.isna(classify_age(-1))
-
-    def test_boundary_18_is_in_18_28(self):
-        assert classify_age(18) == "18-28"
-
-    def test_boundary_60_is_in_over_60(self):
-        assert classify_age(60) == "> 60"
-
-
-class TestCleanEdad:
-
-    def test_extracts_numeric_age_from_plain_string(self, base_df):
-        assert clean_edad(base_df.copy())["edad"].iloc[0] == 25
-
-    def test_extracts_numeric_age_from_suffix_string(self, base_df):
-        assert clean_edad(base_df.copy())["edad"].iloc[1] == 30
-
-    def test_adds_rango_de_edad_column(self, base_df):
-        assert "rango_de_edad" in clean_edad(base_df.copy()).columns
-
-    def test_rango_correct_for_minor(self, base_df):
-        assert clean_edad(base_df.copy())["rango_de_edad"].iloc[3] == "< 18"
-
-    def test_non_numeric_age_becomes_nan(self):
-        assert pd.isna(clean_edad(pd.DataFrame({"edad": ["no tiene edad"]}))["edad"].iloc[0])
-
-    def test_does_not_drop_rows(self, base_df):
-        assert len(clean_edad(base_df.copy())) == len(base_df)
-
-
-# ===========================================================================
-# STRING COLUMN CLEANING
-# ===========================================================================
-
-class TestLowercaseStringColumns:
-
-    def test_lowercases_object_columns(self, base_df):
-        df = base_df.copy()
-        df["nombres"] = ["ANA", "LUIS", "ROSA", "PEDRO"]
-        assert lowercase_string_columns(df)["nombres"].iloc[0] == "ana"
-
-    def test_does_not_affect_numeric_columns(self):
-        df = pd.DataFrame({"edad": [25, 30], "nombre": ["ANA", "LUIS"]})
-        result = lowercase_string_columns(df)
-        assert list(result["edad"]) == [25, 30]
-
-    def test_does_not_drop_rows(self, base_df):
-        assert len(lowercase_string_columns(base_df.copy())) == len(base_df)
-
-    def test_handles_null_values_without_raising(self):
-        lowercase_string_columns(pd.DataFrame({"nombre": ["ANA", None, "LUIS"]}))
-
-
-# ===========================================================================
-# GENDER NORMALISATION
-# ===========================================================================
-
-class TestCleanGenero:
-
-    def test_masculino_maps_to_m(self, base_df):
-        assert clean_genero(base_df.copy(), GENERO_MAPPING)["género"].iloc[0] == "m"
-
-    def test_femenino_maps_to_f(self, base_df):
-        assert clean_genero(base_df.copy(), GENERO_MAPPING)["género"].iloc[1] == "f"
-
-    def test_intersexual_maps_to_i(self):
-        df = pd.DataFrame({"género": ["intersexual"]})
-        assert clean_genero(df, GENERO_MAPPING)["género"].iloc[0] == "i"
-
-    def test_unknown_value_is_unchanged(self):
-        df = pd.DataFrame({"género": ["otro"]})
-        assert clean_genero(df, GENERO_MAPPING)["género"].iloc[0] == "otro"
-
-    def test_missing_column_does_not_raise(self, base_df):
-        clean_genero(base_df.drop(columns=["género"]), GENERO_MAPPING)
-
-    def test_does_not_drop_rows(self, base_df):
-        assert len(clean_genero(base_df.copy(), GENERO_MAPPING)) == len(base_df)
-
-
-# ===========================================================================
-# VALID RECORD FILTERING
-# ===========================================================================
-
-class TestFilterValidRecords:
-
-    def test_returns_two_dataframes(self, base_df):
-        valid, invalid = filter_valid_records(base_df.copy())
-        assert isinstance(valid, pd.DataFrame)
-        assert isinstance(invalid, pd.DataFrame)
-
-    def test_partition_is_exhaustive(self, base_df):
-        valid, invalid = filter_valid_records(base_df.copy())
-        assert len(valid) + len(invalid) == len(base_df)
-
-    def test_all_valid_when_no_nulls(self, base_df):
-        valid, invalid = filter_valid_records(base_df.copy())
-        assert len(invalid) == 0
-        assert len(valid) == len(base_df)
-
-    def test_null_numero_documento_is_invalid(self):
-        # RENAME_DICT maps "número_de_documento" → "numero_de_documento"
-        # so filter_valid_records always sees the clean unaccented name.
-        df = pd.DataFrame({
-            "numero_de_documento": [None, "123"],
-            "nombres":             ["Ana", "Luis"],
-        })
-        valid, invalid = filter_valid_records(df)
-        assert len(invalid) == 1
-        assert len(valid) == 1
-
-    def test_null_nombres_is_invalid(self):
-        df = pd.DataFrame({
-            "numero_de_documento": ["111", "222"],
-            "nombres":             [None, "Luis"],
-        })
-        valid, invalid = filter_valid_records(df)
-        assert len(invalid) == 1
-
-    def test_blank_whitespace_only_is_invalid(self):
-        df = pd.DataFrame({
-            "numero_de_documento": ["111", "   "],
-            "nombres":             ["Ana", "Luis"],
-        })
-        valid, invalid = filter_valid_records(df)
-        assert len(invalid) == 1
-
-    def test_all_invalid_when_all_nulls(self):
-        df = pd.DataFrame({
-            "numero_de_documento": [None, None],
-            "nombres":             [None, None],
-        })
-        valid, invalid = filter_valid_records(df)
-        assert len(valid) == 0
-        assert len(invalid) == 2
-
-    def test_apellidos_absence_does_not_raise(self):
-        """
-        The Excel form uses 'nombre_completo' (renamed to 'nombres') — there
-        is no separate 'apellidos' column. Passing a DataFrame without it
-        must not raise and must not mark valid rows as invalid.
-        """
-        df = pd.DataFrame({
-            "numero_de_documento": ["111", "222"],
-            "nombres":             ["Ana Gómez", "Luis Pérez"],
-        })
-        valid, invalid = filter_valid_records(df)
-        assert len(valid) == 2
-        assert len(invalid) == 0
-
-    def test_does_not_mutate_input(self, base_df):
-        original_len = len(base_df)
-        filter_valid_records(base_df.copy())
-        assert len(base_df) == original_len
-
-    def test_missing_required_column_does_not_raise(self):
-        # If a required column is absent from the DataFrame entirely,
-        # filter_valid_records skips it gracefully rather than raising KeyError.
-        df = pd.DataFrame({"nombres": ["Ana"]})
-        valid, invalid = filter_valid_records(df)
-        assert len(valid) + len(invalid) == 1
-
-
-# ===========================================================================
-# POPULATION FLAGS — GENERIC HELPER
-# ===========================================================================
-
-class TestFlagPopulation:
-
-    def test_flags_when_pattern_matches(self, flag_df):
-        result = flag_population(flag_df("víctima de violencia"), "vvg", ["viole", "vvg"], "vvg")
-        assert result["vvg"].iloc[0] == "vvg"
-
-    def test_nan_when_no_match(self, flag_df):
-        result = flag_population(flag_df("desempleado"), "vvg", ["viole", "vvg"], "vvg")
-        assert pd.isna(result["vvg"].iloc[0])
-
-    def test_nan_is_not_empty_string(self, flag_df):
-        result = flag_population(flag_df("ninguna"), "vvg", ["viole"], "vvg")
-        # pd.NA != "" raises TypeError — use pd.isna() which handles pd.NA,
-        # np.nan and None correctly, and already proves it is not an empty string.
-        assert pd.isna(result["vvg"].iloc[0])
-
-    def test_flags_via_extra_col(self, flag_df):
-        result = flag_population(
-            flag_df(doc="Permiso especial de permanencia"),
-            "migrante", ["migr", "retor"], "Migrante o Retornado",
-            extra_col="tipo_de_documento",
-            extra_patterns=["ermiso", "tranje"],
-        )
-        assert result["migrante"].iloc[0] == "Migrante o Retornado"
-
-    def test_case_insensitive_match(self, flag_df):
-        result = flag_population(flag_df("CONFLICTO ARMADO"), "vca", ["conflic"], "vca")
-        assert result["vca"].iloc[0] == "vca"
-
-    def test_partial_match_sufficient(self, flag_df):
-        result = flag_population(flag_df("proceso de reincorporación"), "reincorporados", ["rein"], "reincorporados")
-        assert result["reincorporados"].iloc[0] == "reincorporados"
-
-
-# ===========================================================================
-# DISABILITY CLASSIFICATION
-# ===========================================================================
-
-class TestFlagDiscapacidad:
-
-    @pytest.mark.parametrize("text,expected_label", [
-        ("discapacidad cognitiva",   "Cognitiva o Intelectual"),
-        ("discapacidad intelectual", "Cognitiva o Intelectual"),
-        ("discapacidad física",      "Física"),
-        ("discapacidad visual",      "Visual"),
-        ("discapacidad auditiva",    "Auditiva"),
-        ("discapacidad múltiple",    "Múltiple"),
-        ("sordoceguera severa",      "Sordoceguera"),
-        ("trastorno psicosocial",    "Psicosocial"),
-        ("en capacidad reducida",    "Discapacidad"),
-    ])
-    def test_disability_type_detected(self, discapacidad_df, text, expected_label):
-        result = flag_discapacidad(discapacidad_df(text), DISCAPACIDAD_PATTERNS)
-        assert result["discapacidad"].iloc[0] == expected_label
-
-    def test_no_match_returns_nan(self, discapacidad_df):
-        assert pd.isna(flag_discapacidad(discapacidad_df("sin ninguna"), DISCAPACIDAD_PATTERNS)["discapacidad"].iloc[0])
-
-    def test_empty_string_returns_nan(self, discapacidad_df):
-        assert pd.isna(flag_discapacidad(discapacidad_df(""), DISCAPACIDAD_PATTERNS)["discapacidad"].iloc[0])
-
-    def test_case_insensitive(self, discapacidad_df):
-        result = flag_discapacidad(discapacidad_df("DISCAPACIDAD VISUAL"), DISCAPACIDAD_PATTERNS)
-        assert result["discapacidad"].iloc[0] == "Visual"
-
-    def test_specific_label_wins_over_catchall(self, discapacidad_df):
-        """
-        'discapacidad física' matches both [ií]sic → 'Física' AND
-        'capacidad' → 'Discapacidad'. The specific label must win because
-        DISCAPACIDAD_PATTERNS evaluates specific patterns first.
-        """
-        result = flag_discapacidad(discapacidad_df("discapacidad física"), DISCAPACIDAD_PATTERNS)
-        assert result["discapacidad"].iloc[0] == "Física"
-
-    def test_does_not_drop_rows(self, base_df):
-        assert len(flag_discapacidad(base_df.copy(), DISCAPACIDAD_PATTERNS)) == len(base_df)
-
-
-# ===========================================================================
-# ADD_POPULATION_FLAGS — END-TO-END ORCHESTRATION
-# ===========================================================================
-
-class TestAddPopulationFlags:
-
-    def test_all_flag_columns_created(self, base_df):
-        result = add_population_flags(base_df.copy())
-        expected = {"vvg", "vca", "reincorporados", "grupos_etnicos", "migrante", "discapacidad"}
-        assert expected.issubset(set(result.columns))
-
-    def test_vvg_flagged_correctly(self, base_df):
-        assert add_population_flags(base_df.copy())["vvg"].iloc[0] == "vvg"
-
-    def test_vca_flagged_correctly(self, base_df):
-        assert add_population_flags(base_df.copy())["vca"].iloc[2] == "vca"
-
-    def test_grupos_etnicos_flagged_correctly(self, base_df):
-        assert add_population_flags(base_df.copy())["grupos_etnicos"].iloc[1] == "Grupos etnicos"
-
-    def test_migrante_flagged_via_documento(self, base_df):
-        assert add_population_flags(base_df.copy())["migrante"].iloc[1] == "Migrante o Retornado"
-
-    def test_discapacidad_fisica_flagged(self, base_df):
-        assert add_population_flags(base_df.copy())["discapacidad"].iloc[0] == "Física"
-
-    def test_plain_row_has_no_flags(self, base_df):
-        result = add_population_flags(base_df.copy())
-        assert pd.isna(result["vvg"].iloc[3])
-        assert pd.isna(result["vca"].iloc[3])
-        assert pd.isna(result["grupos_etnicos"].iloc[3])
-        assert pd.isna(result["migrante"].iloc[3])
-
-    def test_row_count_unchanged(self, base_df):
-        assert len(add_population_flags(base_df.copy())) == len(base_df)
-
-    def test_does_not_mutate_input_columns(self, base_df):
-        original_cols = list(base_df.columns)
-        add_population_flags(base_df.copy())
-        assert list(base_df.columns) == original_cols
+@needs_output
+def test_output_fecha_de_registro_mostly_parsed(output_df):
+    if "fecha_de_registro" not in output_df.columns:
+        pytest.skip("fecha_de_registro absent")
+    parsed_share = output_df["fecha_de_registro"].notna().mean()
+    assert parsed_share >= 0.9, f"Only {parsed_share:.0%} of fecha_de_registro parsed"

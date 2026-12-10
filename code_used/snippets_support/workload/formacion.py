@@ -5,93 +5,72 @@ Formacion pipeline — ingestion and transformation module.
 Entry point (called by Kestra):
     python formacion.py
 
-Reads two env vars injected by Kestra:
-    GCS_BUCKET   full bucket + prefix, e.g.
-                 "operations-raw-data_public-employment-pulse/formacion"
-    MONTH        integer month of interest (used to stamp output parquet)
-    YEAR         integer year  of interest (used to stamp output parquet)
+Env vars injected by Kestra:
+    GCS_FILE_PATH   path of the single Excel file to load, read directly
+                    with pd.read_excel (gcsfs must be installed, not
+                    imported). With or without the gs:// prefix, e.g.
+                    "operations-raw-data_public-employment-pulse/consolidado_cursos_02.xlsx"
+    MONTH           integer month of interest (used to stamp output parquet)
+    YEAR            integer year  of interest (used to stamp output parquet)
 
-Optional env var:
-    SHEET_OVERRIDES_PATH   path to a local JSON file mapping a filename
-                           substring (lowercase) -> exact sheet name to use,
-                           for the rare file that content-detection can't
-                           resolve confidently. Not required in the normal
-                           case — see resolve_sheet() below.
+Optional env vars:
+    SHEET_NAME      exact sheet to read. If unset, the data sheet is found
+                    by content (see resolve_sheet_and_header()).
+    SKIPROWS        rows to skip before the header row. If unset, the header
+                    row is found by content within the first
+                    MAX_HEADER_SEARCH_ROWS rows.
+    DATA_PROCESSED  output file prefix (default "formacion").
 
 Pipeline steps
 --------------
-1. ingest_from_gcs()      List the bucket prefix, detect the sheet in each
-                          file BY CONTENT (falling back to an optional
-                          override file, never to a blind "first sheet"
-                          default), download + concat into a single raw
-                          DataFrame, then restrict to the 27 columns in
-                          SELECT_COLUMNS.
-2. normalize_column_names()  Clean column headers.
-3. rename with RENAME_DICT   Map long/special column names to short keys.
-                             Note: "indique_el_curso_al_que_desea_inscribirse" (no
-                             trailing underscore) maps to "curso_inscrito" only.
-4. filter_valid_records()    Drop rows missing numero_de_documento or nombres.
-5. cast_datetime_columns()   Parse date columns.
-6. clean_edad()              Extract numeric age, derive rango_de_edad.
-7. lowercase_string_columns() Lowercase all object columns.
-8. clean_genero()            Map full gender labels to single characters.
-9. add_population_flags()    Derive VVG, VCA, migrante, étnico, discapacidad,
-                             reincorporados columns.
-10. Write output parquet + record_count.txt for Kestra to consume.
+1. ingest_from_gcs()          Read the one file, locate the data sheet
+                              and header row, normalise + rename columns,
+                              restrict to the 27 columns in SELECT_COLUMNS.
+2. normalize_column_names()   Clean column headers.
+3. rename with RENAME_DICT    Map long/special column names to short keys.
+                              Note: "indique_el_curso_al_que_desea_inscribirse"
+                              -> "curso_inscrito".
+4. clean_numero_documento()   Keep digits only, cast to Int64.
+   filter_valid_records()     Drop rows missing numero_de_documento or nombres.
+5. cast_datetime_columns()    Parse date columns (format="mixed").
+6. clean_edad()               Extract numeric age, derive rango_de_edad.
+7. lowercase_string_columns() Lowercase all string values.
+8. clean_genero()             Map full gender labels to single characters.
+9. add_population_flags()     Derive VVG, VCA, migrante, étnico, discapacidad,
+                              reincorporados columns.
+10. clean_phone_columns()     celular / celular_adicional / telefono -> digits-only text.
+11. make_parquet_safe()       Cast any column that still mixes types to text.
+12. Write output parquet + record_count.txt for Kestra to consume.
 
-WHY SHEET/COURSE DETECTION CHANGED
------------------------------------
-Course names and the sheet names inside each monthly Excel file change every
-month (new courses are onboarded constantly, and nobody controls how the
-source form exports its sheet names). The old approach (SHEET_MAP: a
-filename-keyword -> sheet-name lookup you had to edit in code every month)
-does not scale to that reality, and its fallback (blindly read the first
-sheet) fails *silently* — a wrong-sheet read just produces a DataFrame with
-garbage columns that get quietly dropped later by the SELECT_COLUMNS filter.
-
-The new resolve_sheet() instead scores every sheet in a workbook by whether
-it actually contains the identity columns every enrollment sheet must have
-(numero_de_documento, nombres), regardless of what the sheet or file is
-named. This requires zero code changes when a new course file shows up.
-A small optional override file remains for genuinely ambiguous edge cases,
-but it's no longer required in the common case, and an unresolved file now
-raises loudly instead of defaulting to the wrong sheet.
+Sheet and header detection
+--------------------------
+Sheet names change from export to export, and some exports have title rows
+above the real header. Unless SHEET_NAME / SKIPROWS are given, every sheet is
+scanned and each of its first rows is tried as the header; the (sheet, row)
+pair whose header contains both identity columns (numero_de_documento,
+nombres) after normalisation + renaming wins. If none does, the run fails
+loudly instead of silently reading the wrong sheet.
 """
 
 import os
-import io
-import json
+import re
 import pandas as pd
 import numpy as np
-import gcsfs
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
-# Optional manual override: filename substring (lowercase) -> exact sheet name.
-# Only needed for genuinely ambiguous files that content-detection can't
-# resolve on its own (e.g. two sheets that both look like valid data).
-# Loaded from a JSON file so ops can edit it without a code deploy — see
-# load_sheet_overrides(). Empty dict if no override file is configured.
-SHEET_OVERRIDES: dict[str, str] = {}
-
-# How many of the required identity columns a sheet must contain (after
-# normalize_column_names + RENAME_DICT) before resolve_sheet() will accept
-# it as the data sheet. Kept at 2 (both identity columns) to avoid false
-# positives on unrelated summary/pivot sheets that might contain just one.
+# How many of the required identity columns a header must contain (after
+# normalize_column_names + RENAME_DICT) to be accepted as the data header.
+# Kept at 2 (both) to avoid false positives on summary/pivot sheets.
 MIN_IDENTITY_SCORE = 2
 
-# Canonical identity column -> header spellings that should count toward it.
-# These are checked AFTER normalize_column_names + RENAME_DICT are applied
-# to the candidate sheet, so accented / long-form headers are already
-# resolved to their canonical name by the time this check runs.
-REQUIRED_IDENTITY_HINTS: dict[str, list[str]] = {
-    "numero_de_documento": ["numero_de_documento"],
-    "nombres":             ["nombres"],
-}
+# Canonical identity columns, checked AFTER normalisation + RENAME_DICT, so
+# accented / long-form headers are already resolved to these names.
+REQUIRED_IDENTITY_COLUMNS: list[str] = ["numero_de_documento", "nombres"]
 
-# How many rows to peek when scoring a candidate sheet. Small on purpose —
-# this is just enough to read the header row and confirm columns exist.
-SHEET_PEEK_ROWS = 5
+# Header row search window: rows 0..MAX_HEADER_SEARCH_ROWS of each sheet are
+# tried as the header when SKIPROWS is not given.
+MAX_HEADER_SEARCH_ROWS = 10
 
 RENAME_DICT: dict[str, str] = {
     # ── Long / special-character headers ─────────────────────────────────────
@@ -143,10 +122,12 @@ SELECT_COLUMNS: list[str] = [
     "tipo_de_población",
     "tipo_discapacidad",          # renamed from "¿tiene_alguna_discapacidad?"
     "curso_inscrito",             # renamed from "indique_el_curso_al_que_desea_inscribirse"
-    "anexo_cedula",               # renamed from "adjunte_fotocopia_de_su_cédula"
+    "anexo_cedula",              # renamed from "adjunte_fotocopia_de_su_cédula"
 ]
 
 DATETIME_COLUMNS: list[str] = ["fecha_de_nacimiento", "fecha_de_registro"]
+
+PHONE_COLUMNS: list[str] = ["celular", "celular_adicional", "telefono"]
 
 GENERO_MAPPING: dict[str, str] = {
     "masculino": "m",
@@ -167,142 +148,76 @@ DISCAPACIDAD_PATTERNS: dict[str, str] = {
 }
 
 
-# ── Sheet override loading ───────────────────────────────────────────────────
-
-def load_sheet_overrides(path: str | None) -> dict[str, str]:
-    """
-    Load an optional filename-keyword -> sheet-name override map from a JSON
-    file, e.g.:
-
-        {
-          "cocteleria": "COCTELERIA BASICA - MAYOR DE 18",
-          "un archivo raro que confunde la deteccion": "Hoja3"
-        }
-
-    This is only needed for genuinely ambiguous files that content-based
-    detection can't resolve on its own. It is NOT required for the normal
-    monthly case of new course names appearing — those are handled by
-    resolve_sheet()'s content scoring with no configuration at all.
-
-    Returns an empty dict if *path* is None, missing, or unreadable — the
-    pipeline must never hard-fail just because no override file exists.
-    """
-    if not path:
-        return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return {str(k).lower(): str(v) for k, v in json.load(f).items()}
-    except FileNotFoundError:
-        return {}
-    except (json.JSONDecodeError, OSError) as e:
-        print(f"  ⚠  Could not read sheet overrides file at {path}: {e}")
-        return {}
-
-
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
-def normalize_column_names(df: pd.DataFrame) -> pd.DataFrame:
-    """Strip, lowercase and underscore all column headers."""
-    df.columns = (
-        df.columns
+def _normalize_labels(labels: pd.Index) -> pd.Index:
+    """Strip, lowercase and underscore a set of header labels."""
+    return (
+        pd.Index(labels).astype(str)
         .str.replace(r"\r|\n", " ", regex=True)
         .str.replace(r"\s+", " ", regex=True)
         .str.strip()
         .str.lower()
         .str.replace(" ", "_")
     )
+
+
+def normalize_column_names(df: pd.DataFrame) -> pd.DataFrame:
+    """Strip, lowercase and underscore all column headers."""
+    df.columns = _normalize_labels(df.columns)
     return df
 
 
-def _score_sheet_identity_columns(
-    raw_bytes: bytes,
-    sheet_name: str,
-    skiprows: int,
+def _identity_score(labels: pd.Index, rename_dict: dict[str, str]) -> int:
+    """How many REQUIRED_IDENTITY_COLUMNS appear in *labels* once renamed."""
+    renamed = {rename_dict.get(c, c) for c in _normalize_labels(labels)}
+    return sum(col in renamed for col in REQUIRED_IDENTITY_COLUMNS)
+
+
+def resolve_sheet_and_header(
+    peeks: dict[str, pd.DataFrame],
     rename_dict: dict[str, str],
-) -> int:
-    """
-    Peek at *sheet_name* and return how many of REQUIRED_IDENTITY_HINTS'
-    canonical identity columns are present after normalisation + renaming.
-
-    Returns -1 if the sheet can't even be read at the given skiprows offset
-    (e.g. wrong header row, empty sheet, corrupt sheet) so it never wins
-    against a sheet that reads cleanly.
-    """
-    try:
-        peek = pd.read_excel(
-            io.BytesIO(raw_bytes),
-            sheet_name=sheet_name,
-            skiprows=skiprows,
-            header=0,
-            nrows=SHEET_PEEK_ROWS,
-        )
-    except Exception:
-        return -1
-
-    peek = normalize_column_names(peek)
-    peek.rename(columns=rename_dict, inplace=True)
-    cols = set(peek.columns)
-
-    score = 0
-    for canonical, variants in REQUIRED_IDENTITY_HINTS.items():
-        if canonical in cols or any(v in cols for v in variants):
-            score += 1
-    return score
-
-
-def resolve_sheet(
-    filename: str,
-    raw_bytes: bytes,
-    xl: pd.ExcelFile,
-    rename_dict: dict[str, str],
-    skiprows: int = 2,
-    overrides: dict[str, str] | None = None,
+    skiprows: int | None = None,
     min_score: int = MIN_IDENTITY_SCORE,
-) -> str:
+) -> tuple[str, int]:
     """
-    Return the sheet name to read from *xl*.
+    Return (sheet_name, skiprows) for the data table.
 
-    Resolution order:
-      1. Manual override: first key in *overrides* whose substring appears
-         in the (lowercased) filename, IF that sheet name exists in this
-         workbook. Intended only for edge cases content-detection can't
-         confidently resolve.
-      2. Content-based detection: score every sheet in the workbook by how
-         many required identity columns (numero_de_documento, nombres) it
-         contains once normalised and renamed, and return the best match.
-         This is what handles the normal monthly case — new course names,
-         new sheet names — with zero configuration.
+    *peeks* maps each candidate sheet to its first rows read with
+    header=None (as returned by pd.read_excel(..., sheet_name=None,
+    header=None, nrows=...)). Every row in that window is scored in memory
+    as a potential header, so the file is only read once for detection.
+    *skiprows*, when given, pins the header row and only the sheet is searched.
 
     Raises:
-        ValueError: if no sheet in the workbook scores >= *min_score*.
-                    This is intentional — silently reading the wrong sheet
-                    causes data to vanish downstream with no visible error,
-                    which is worse than failing loudly here.
+        ValueError: if no (sheet, row) pair scores >= *min_score*. Failing
+                    here is intentional: reading the wrong sheet makes data
+                    vanish downstream with no visible error.
     """
-    overrides = overrides or {}
-    name_lower = filename.lower()
+    rows = [skiprows] if skiprows is not None else range(MAX_HEADER_SEARCH_ROWS + 1)
 
-    # 1. Manual override (rare edge case)
-    for keyword, sheet_name in overrides.items():
-        if keyword in name_lower and sheet_name in xl.sheet_names:
-            return sheet_name
+    best: tuple[str, int] | None = None
+    best_score = -1
+    scores: dict[str, int] = {}
 
-    # 2. Content-based detection (normal case)
-    scores = {
-        name: _score_sheet_identity_columns(raw_bytes, name, skiprows, rename_dict)
-        for name in xl.sheet_names
-    }
-    best_sheet, best_score = max(scores.items(), key=lambda kv: kv[1])
+    for sheet, peek in peeks.items():
+        scores[sheet] = -1
+        for r in rows:
+            if r >= len(peek):
+                break
+            score = _identity_score(peek.iloc[r].fillna("").values, rename_dict)
+            scores[sheet] = max(scores[sheet], score)
+            if score > best_score:          # ties keep the earliest sheet/row
+                best, best_score = (sheet, r), score
 
-    if best_score < min_score:
+    if best is None or best_score < min_score:
         raise ValueError(
-            f"Could not confidently identify the data sheet in '{filename}'. "
-            f"Sheet identity-column scores: {scores} "
-            f"(need >= {min_score}/{len(REQUIRED_IDENTITY_HINTS)}). "
-            f"If this file is legitimate but structured differently, add an "
-            f"entry to the sheet overrides file rather than editing code."
+            "Could not identify the data sheet/header row. Best identity-column "
+            f"score per sheet: {scores} (need >= {min_score}/"
+            f"{len(REQUIRED_IDENTITY_COLUMNS)}). Set SHEET_NAME and/or SKIPROWS "
+            "if the file is legitimate but structured differently."
         )
-    return best_sheet
+    return best
 
 
 def classify_age(age: int | float) -> str | float:
@@ -324,138 +239,126 @@ def classify_age(age: int | float) -> str | float:
 # ── Ingestion ─────────────────────────────────────────────────────────────────
 
 def ingest_from_gcs(
-    bucket_prefix: str,
-    fs: gcsfs.GCSFileSystem,
+    gcs_path: str,
     rename_dict: dict[str, str],
-    skiprows: int = 2,
-    sheet_overrides: dict[str, str] | None = None,
+    sheet_name: str | None = None,
+    skiprows: int | None = None,
 ) -> pd.DataFrame:
     """
-    Single unified task: list every .xlsx file under *bucket_prefix* in GCS,
-    read the relevant sheet from each one (auto-detected by content — see
-    resolve_sheet()), normalise + rename columns, and return a single
-    concatenated DataFrame containing only the columns declared in
-    SELECT_COLUMNS.
+    Read ONE Excel file with pd.read_excel and return it normalised, renamed
+    and restricted to SELECT_COLUMNS.
+
+    pandas reads "gs://" paths directly. It uses gcsfs behind the scenes, so
+    gcsfs must be installed (it doesn't need to be imported), and it picks up
+    the VM's service-account credentials automatically.
 
     Args:
-        bucket_prefix   : GCS path without gs://, e.g.
-                          "my-bucket/formacion"
-        fs              : authenticated GCSFileSystem instance
-        rename_dict     : column rename mapping applied after normalisation
-        skiprows        : rows to skip before the header row in each sheet
-        sheet_overrides : optional filename-keyword -> sheet-name overrides
-                          for edge cases content-detection can't resolve
-
-    Returns:
-        Combined DataFrame with common columns only.
+        gcs_path    : "gs://bucket/path/file.xlsx". A path without a scheme
+                      that doesn't exist locally gets "gs://" prepended; a
+                      local path is read as-is (handy for testing).
+        rename_dict : column rename mapping applied after normalisation
+        sheet_name  : exact sheet to read; auto-detected when None
+        skiprows    : rows above the header; auto-detected when None
 
     Raises:
-        FileNotFoundError : if no .xlsx files are found under the prefix
-        ValueError        : if the files share no common columns, or if a
-                            file's data sheet can't be confidently identified
+        FileNotFoundError : if the file doesn't exist
+        ValueError        : if the sheet doesn't exist or the data
+                            sheet/header can't be identified
     """
-    sheet_overrides = sheet_overrides or {}
+    if "://" not in gcs_path and not os.path.exists(gcs_path):
+        gcs_path = f"gs://{gcs_path}"
 
-    # 1. Discover all Excel files under the prefix ─────────────────────────
-    all_paths: list[str] = fs.glob(f"{bucket_prefix}/*.xlsx")
-    if not all_paths:
-        raise FileNotFoundError(
-            f"No .xlsx files found under gs://{bucket_prefix}"
+    # 1. Locate sheet + header row (skipped when both are pinned) ──────────
+    if sheet_name is not None and skiprows is not None:
+        sheet, header_row = sheet_name, skiprows
+    else:
+        nrows = (skiprows if skiprows is not None else MAX_HEADER_SEARCH_ROWS) + 1
+        peeks = pd.read_excel(
+            gcs_path,
+            sheet_name=sheet_name,     # None -> every sheet, as a dict
+            header=None,
+            nrows=nrows,
         )
-    print(f"  Found {len(all_paths)} file(s) under gs://{bucket_prefix}")
-
-    dataframes: list[pd.DataFrame] = []
-    column_sets: list[set] = []
-    skipped_files: list[str] = []
-
-    # 2. Download, read and normalise each file ─────────────────────────────
-    for gcs_path in sorted(all_paths):
-        filename = os.path.basename(gcs_path)
-
-        with fs.open(gcs_path, "rb") as f:
-            raw_bytes = f.read()
-
-        xl = pd.ExcelFile(io.BytesIO(raw_bytes))
-
-        try:
-            sheet_name = resolve_sheet(
-                filename, raw_bytes, xl, rename_dict,
-                skiprows=skiprows, overrides=sheet_overrides,
-            )
-        except ValueError as e:
-            # One unreadable/ambiguous file should not sink the whole
-            # monthly run — skip it, flag it loudly, and keep going.
-            print(f"    ✗ {filename:55s} → SKIPPED: {e}")
-            skipped_files.append(filename)
-            continue
-
-        df = pd.read_excel(
-            io.BytesIO(raw_bytes),
-            sheet_name=sheet_name,
-            skiprows=skiprows,
-            header=0,
+        if isinstance(peeks, pd.DataFrame):
+            peeks = {sheet_name: peeks}
+        sheet, header_row = resolve_sheet_and_header(
+            peeks, rename_dict, skiprows=skiprows
         )
 
-        df = normalize_column_names(df)
-        df.rename(columns=rename_dict, inplace=True)
-        df["_source_file"] = filename   # traceability column; dropped later
+    # 2. Full read of the chosen sheet ─────────────────────────────────────
+    df = pd.read_excel(gcs_path, sheet_name=sheet, skiprows=header_row, header=0)
+    df = normalize_column_names(df)
+    df.rename(columns=rename_dict, inplace=True)
+    print(f"  Read {gcs_path}")
+    print(f"  Sheet: '{sheet}' | header row: {header_row} | rows: {len(df)}")
 
-        dataframes.append(df)
-        column_sets.append(set(df.columns))
-        print(f"    ✓ {filename:55s} → sheet: '{sheet_name}' | rows: {len(df)}")
-
-    if not dataframes:
-        raise FileNotFoundError(
-            f"No usable .xlsx files under gs://{bucket_prefix} — "
-            f"all {len(all_paths)} file(s) were skipped: {skipped_files}"
-        )
-    if skipped_files:
-        print(f"  ⚠  Skipped {len(skipped_files)} file(s) that could not be "
-              f"auto-mapped to a data sheet: {skipped_files}")
-
-    # 3. Verify at least one common column exists as a sanity check ──────────
-    data_col_sets = [cs - {"_source_file"} for cs in column_sets]
-    common_columns = list(data_col_sets[0].intersection(*data_col_sets[1:]))
-
-    if not common_columns:
-        raise ValueError(
-            "No common columns found across the Excel files in "
-            f"gs://{bucket_prefix}. Check RENAME_DICT and sheet contents."
-        )
-
-    all_columns = sorted(
-        set().union(*data_col_sets),
-        key=lambda c: (c not in common_columns, c)
-    )
-    print(f"\n  Common columns ({len(common_columns)}): {sorted(common_columns)}")
-    print(f"  Total columns after outer join ({len(all_columns)}): {all_columns}")
-
-    # 4. Outer concat: keep ALL columns from all files, NaN-fill missing ones.
-    combined = pd.concat(
-        dataframes,
-        join="outer",
-        ignore_index=True,
-    )
-    combined = combined.drop(columns=["_source_file"])
-
-    # 5. Restrict to the declared column set. Any column not in SELECT_COLUMNS is silently dropped so that noise
-    cols_to_keep = [c for c in SELECT_COLUMNS if c in combined.columns]
-    missing = [c for c in SELECT_COLUMNS if c not in combined.columns]
+    # 3. Restrict to the declared column set; anything else is dropped. ────
+    cols_to_keep = [c for c in SELECT_COLUMNS if c in df.columns]
+    missing = [c for c in SELECT_COLUMNS if c not in df.columns]
     if missing:
-        print(f"  ⚠  Columns declared in SELECT_COLUMNS but absent from files: {missing}")
-    combined = combined[cols_to_keep]
+        print(f"  ⚠  Columns declared in SELECT_COLUMNS but absent from file: {missing}")
+    df = df[cols_to_keep]
 
-    print(f"  Combined DataFrame: {len(combined)} rows × {len(combined.columns)} columns\n")
-    return combined
+    print(f"  Loaded DataFrame: {len(df)} rows × {len(df.columns)} columns\n")
+    return df
 
 
 # ── Cleaning ──────────────────────────────────────────────────────────────────
 
 def cast_datetime_columns(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
-    """Coerce specified columns to datetime; unparseable values become NaT."""
+    """
+    Coerce specified columns to datetime; unparseable values become NaT.
+
+    format="mixed" parses each value independently, so a column that mixes
+    real Excel dates, "dd/mm/yyyy" strings and "yyyy-mm-dd hh:mm" strings
+    (common when several monthly files are concatenated) no longer gets
+    coerced to NaT just because it doesn't match the first value's format.
+    Requires pandas >= 2.0.
+
+    ISO-style values ("yyyy-mm-dd...", including real Excel dates once cast
+    to str) are parsed WITHOUT dayfirst: with dayfirst=True pandas reads
+    "2026-03-07" as 3 July. Everything else ("dd/mm/yyyy") uses dayfirst.
+    """
     for col in columns:
-        if col in df.columns:
-            df[col] = pd.to_datetime(df[col], dayfirst=True, errors="coerce")
+        if col not in df.columns:
+            continue
+        values = df[col]
+        is_iso = values.astype(str).str.match(r"^\s*\d{4}-\d{1,2}-\d{1,2}")
+        parsed = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+        if is_iso.any():
+            parsed[is_iso] = pd.to_datetime(
+                values[is_iso].astype(str).str.strip(),
+                format="mixed", dayfirst=False, errors="coerce",
+            )
+        if (~is_iso).any():
+            parsed[~is_iso] = pd.to_datetime(
+                values[~is_iso], format="mixed", dayfirst=True, errors="coerce"
+            )
+        df[col] = parsed
+    return df
+
+
+def clean_numero_documento(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Normalise numero_de_documento to a nullable integer (Int64).
+
+    Handles the shapes the source forms actually produce:
+      - numeric cells read by Excel as float   1234567.0     -> 1234567
+      - thousands separators                   "1.234.567"   -> 1234567
+      - stray spaces / prefixes                " CC 1234567" -> 1234567
+    Values with no digits at all become <NA>, so filter_valid_records()
+    drops them afterwards.
+    """
+    if "numero_de_documento" not in df.columns:
+        return df
+    df["numero_de_documento"] = (
+        df["numero_de_documento"].astype(str)
+        .str.strip()
+        .str.replace(r"\.0+$", "", regex=True)      # float artefact from Excel
+        .str.replace(r"[.,\s]", "", regex=True)     # thousands separators
+        .str.extract(r"(\d+)", expand=False)
+        .astype("Int64")
+    )
     return df
 
 
@@ -473,10 +376,66 @@ def clean_edad(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _clean_phone(value) -> str | None:
+    """
+    Normalise one phone cell to digits-only text.
+
+        3001098644.0                  -> "3001098644"
+        "300 1098644"                 -> "3001098644"
+        "300-109-8644 / 315 777 8888" -> "3001098644/3157778888"
+        "", "n/a", None, NaN          -> None
+    """
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return None
+    if isinstance(value, (int, np.integer)):
+        return str(value)
+    if isinstance(value, (float, np.floating)):
+        return str(int(value)) if value.is_integer() else str(value)
+    text = re.sub(r"[^\d/,;]", "", str(value))       # keep digits + separators
+    parts = [p for p in re.split(r"[/,;]+", text) if p]
+    return "/".join(parts) or None
+
+
+def clean_phone_columns(
+    df: pd.DataFrame, columns: list[str] = PHONE_COLUMNS
+) -> pd.DataFrame:
+    """Store phone columns as digits-only text (see _clean_phone)."""
+    for col in columns:
+        if col in df.columns:
+            df[col] = df[col].map(_clean_phone).astype("string")
+    return df
+
+
+def make_parquet_safe(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Safety net before to_parquet: any object column that mixes Python types
+    (e.g. ints and strs) is cast to text, so pyarrow never has to guess a
+    single type for it. Nulls stay null. Columns with one consistent type,
+    datetimes and nullable ints are left alone.
+    """
+    for col in df.select_dtypes(include="object").columns:
+        types = {type(v) for v in df[col].dropna()}
+        if len(types) > 1:
+            print(f"  ⚠  Column '{col}' mixes types {sorted(t.__name__ for t in types)}"
+                  " → stored as text")
+            df[col] = df[col].map(
+                lambda v: v if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v)
+            ).astype("string")
+    return df
+
+
 def lowercase_string_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Lowercase the values of every object-dtype column."""
-    obj_cols = df.select_dtypes(include="object").columns
-    df[obj_cols] = df[obj_cols].apply(lambda col: col.str.lower())
+    """
+    Lowercase the values of every string column.
+
+    Only actual str values are lowercased; anything else in the column
+    (numbers, dates, NaN) is left untouched. A plain .str.lower() would turn
+    every non-string cell in a mixed column into NaN.
+    """
+    obj_cols = df.select_dtypes(include=["object", "string"]).columns
+    df[obj_cols] = df[obj_cols].apply(
+        lambda col: col.map(lambda v: v.lower() if isinstance(v, str) else v)
+    )
     return df
 
 
@@ -603,30 +562,33 @@ def add_population_flags(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+
+
 # ── Pipeline ──────────────────────────────────────────────────────────────────
 
 def run_pipeline(
-    bucket_prefix: str,
+    gcs_path: str,
     month: int,
     year: int,
-    sheet_overrides: dict[str, str] | None = None,
+    sheet_name: str | None = None,
+    skiprows: int | None = None,
 ) -> pd.DataFrame:
     """
     Full end-to-end pipeline.
 
-    1. Ingest (list + download + concat) all Excel files from GCS, with the
-       data sheet in each file auto-detected by content.
-    2. Clean and transform.
+    1. Ingest the single Excel file from GCS.
+    2. Validate, clean and transform.
     3. Return the processed DataFrame.
     """
-    fs = gcsfs.GCSFileSystem()
-
     # ── Ingest ────────────────────────────────────────────────────────────
     inscritos = ingest_from_gcs(
-        bucket_prefix, fs, RENAME_DICT, sheet_overrides=sheet_overrides
+        gcs_path, RENAME_DICT, sheet_name=sheet_name, skiprows=skiprows
     )
 
     # ── Validate ──────────────────────────────────────────────────────────
+    # Clean the document number first so values with no digits become <NA>
+    # and are dropped by filter_valid_records together with the empty ones.
+    inscritos = clean_numero_documento(inscritos)
     inscritos, _ = filter_valid_records(inscritos)
 
     # ── Transform ─────────────────────────────────────────────────────────
@@ -635,13 +597,14 @@ def run_pipeline(
     inscritos = lowercase_string_columns(inscritos)
     inscritos = clean_genero(inscritos, GENERO_MAPPING)
     inscritos = add_population_flags(inscritos)
+    inscritos = clean_phone_columns(inscritos)
 
     # ── Pipeline metadata ─────────────────────────────────────────────────
     inscritos["mes"]  = month
     inscritos["anio"] = year
 
-    # Drop internal traceability column (kept in _source_file only for debugging during development).
-    inscritos = inscritos.drop(columns=["_source_file"], errors="ignore")
+    # Last step before writing: no column may mix types, or to_parquet fails.
+    inscritos = make_parquet_safe(inscritos)
 
     return inscritos
 
@@ -649,14 +612,18 @@ def run_pipeline(
 # ── Entry point (called by Kestra) ────────────────────────────────────────────
 
 if __name__ == "__main__":
-    bucket_prefix = os.environ["GCS_BUCKET"]
-    month         = int(os.environ["MONTH"])
-    year          = int(os.environ["YEAR"])
+    gcs_path = os.environ["GCS_FILE_PATH"]
+    month    = int(os.environ["MONTH"])
+    year     = int(os.environ["YEAR"])
 
-    # Optional: only needed for genuinely ambiguous files. Absent by default.
-    overrides = load_sheet_overrides(os.environ.get("SHEET_OVERRIDES_PATH"))
+    # Optional pins; empty string counts as "not set" (Kestra often passes "").
+    sheet_name = os.environ.get("SHEET_NAME") or None
+    skiprows_env = os.environ.get("SKIPROWS")
+    skiprows = int(skiprows_env) if skiprows_env else None
 
-    inscritos = run_pipeline(bucket_prefix, month, year, sheet_overrides=overrides)
+    inscritos = run_pipeline(
+        gcs_path, month, year, sheet_name=sheet_name, skiprows=skiprows
+    )
 
     # Write output artefacts consumed by Kestra outputFiles
     data_processed = os.environ.get("DATA_PROCESSED", "formacion")
