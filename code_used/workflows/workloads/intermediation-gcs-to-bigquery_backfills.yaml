@@ -268,7 +268,38 @@ tasks:
       ) AS source
       ON target.unique_row_id = source.unique_row_id
       WHEN NOT MATCHED THEN
-        INSERT ROW;
+        INSERT (
+          unique_row_id, filename, item, mes_registro, convenio, gestion_vacante,
+          poblacion, `no`, codigo_proceso, nombre_de_la_empresa, nombre_de_la_vacante,
+          puestos_de_trabajo_en_plataforma, fecha_de_publicacion_de_la_vacante,
+          fecha_de_vencimiento_de_la_vacante, hojas_de_vida_remitidas,
+          fecha_envio_hojas_de_vida_a_la_empresa, nombre_del_candidato, cedula,
+          telefono, edad, rango_de_edad, nivel_educativo, formacion, sexo, barrio,
+          condicion, gestor, intermediador, llamada_convocatoria_base_de_datos,
+          observacion_intermediacion, observacion_gestion, observacion_del_candidato,
+          mes_de_colocacion_en_plataforma, colocado, semana_publicacion_vacante,
+          mes_publicacion_vacante, tipo_de_vacante, anio_publicacion_vacante,
+          discapacidad, vca, vvg, migrante, etnias, reincorporados,
+          created_at, loaded_at
+        )
+        VALUES (
+          source.unique_row_id, source.filename, source.item, source.mes_registro,
+          source.convenio, source.gestion_vacante, source.poblacion, source.`no`,
+          source.codigo_proceso, source.nombre_de_la_empresa, source.nombre_de_la_vacante,
+          source.puestos_de_trabajo_en_plataforma, source.fecha_de_publicacion_de_la_vacante,
+          source.fecha_de_vencimiento_de_la_vacante, source.hojas_de_vida_remitidas,
+          source.fecha_envio_hojas_de_vida_a_la_empresa, source.nombre_del_candidato,
+          source.cedula, source.telefono, source.edad, source.rango_de_edad,
+          source.nivel_educativo, source.formacion, source.sexo, source.barrio,
+          source.condicion, source.gestor, source.intermediador,
+          source.llamada_convocatoria_base_de_datos, source.observacion_intermediacion,
+          source.observacion_gestion, source.observacion_del_candidato,
+          source.mes_de_colocacion_en_plataforma, source.colocado,
+          source.semana_publicacion_vacante, source.mes_publicacion_vacante,
+          source.tipo_de_vacante, source.anio_publicacion_vacante, source.discapacidad,
+          source.vca, source.vvg, source.migrante, source.etnias, source.reincorporados,
+          source.created_at, CURRENT_TIMESTAMP()  -- ← explicitly sets loaded_at
+        );
 
   - id: drop_staging_table
     type: io.kestra.plugin.gcp.bigquery.Query
@@ -394,7 +425,7 @@ tasks:
 triggers:
   - id: schedule_monthly_load
     type: io.kestra.plugin.core.trigger.Schedule
-    cron: "0 3 6 * *"  # Run at 3 AM on the 6th of each month
+    cron: "0 3 8 * *"  # 3 AM on the 8th: after the raw backfill (7th, 20:00) has written the parquet
     inputs:
       data_processed: intermediacion
       load_mode: WRITE_APPEND

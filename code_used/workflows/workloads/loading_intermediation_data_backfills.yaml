@@ -14,7 +14,7 @@ variables:
   table: "public.{{inputs.data_processed}}"
   file: "{{inputs.data_processed}}_{{ trigger.date | date('yyyy_M') }}"
   month_name: "{{ trigger.date | date('MMMM') | lower }}"
-  month_padded: "{{ '%02d' | format( trigger.date | date('M') ) }}"
+  month_padded: "{{ trigger.date | date('MM') }}"
 
 tasks:
   - id: download_intermediation_file
@@ -125,7 +125,7 @@ tasks:
     beforeCommands:
       - pip install pandas "sqlalchemy<2.1" psycopg2-binary pyarrow fastparquet
     inputFiles:
-      data_file: "{{ outputs.reading_monthly_registries.outputFiles['intermediacion_'+ trigger.date | date('yyyy_M') +'.parquet'] }}"
+      data_file: "{{ outputs.reading_monthly_registries.outputFiles['intermediacion_' ~ (trigger.date | date('yyyy_M')) ~ '.parquet'] }}"
     env:
       DB_HOST: "{{ kv('POSTGRES_HOST') }}"
       DB_PORT: "{{ kv('POSTGRES_PORT') }}"
@@ -225,7 +225,8 @@ tasks:
                 df[col] = pd.to_datetime(df[col], format='mixed', dayfirst=True, errors='coerce')
         
         # Handle numeric columns
-        numeric_columns = ['puestos_de_trabajo_en_plataforma', 'hojas_de_vida_remitidas', 'edad', 'semana_publicacion_vacante', 'anio_publicacion_vacante']
+        numeric_columns = ['item', 'colocado', 'puestos_de_trabajo_en_plataforma', 'hojas_de_vida_remitidas',
+                           'edad', 'semana_publicacion_vacante', 'anio_publicacion_vacante']
         for col in numeric_columns:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors='coerce')
@@ -403,4 +404,4 @@ triggers:
     type: io.kestra.plugin.core.trigger.Schedule
     cron: "0 20 7 * *"
     inputs:
-      data_processed: intermediacion_hv
+      data_processed: intermediacion
